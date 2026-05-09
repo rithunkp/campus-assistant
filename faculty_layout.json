@@ -1,0 +1,6 @@
+{
+  "faculty": [
+    { "faculty_id": "FAC001", "name": "Dr. Meera Iyer", "dept": "Computer Science", "room": "B204", "status": "AVAILABLE" },
+    { "faculty_id": "FAC002", "name": "Prof. Rahul Nair", "dept": "Electronics", "room": "C118", "status": "BUSY" }
+  ]
+}

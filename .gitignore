@@ -1,0 +1,69 @@
+# Python bytecode and caches
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+
+# Virtual environments
+.venv/
+venv/
+env/
+ENV/
+
+# Local configuration and secrets
+.env
+.env.*
+*.local
+secrets.*
+esp32/config.local.py
+
+# Logs and runtime output
+*.log
+logs/
+*.pid
+*.tmp
+tmp/
+temp/
+
+# Build and packaging output
+build/
+dist/
+*.egg-info/
+*.egg
+
+# IDE/editor files
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+
+# OS metadata
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# MediaPipe/OpenCV/Pygame generated captures or recordings
+captures/
+screenshots/
+recordings/
+*.avi
+*.mp4
+*.mov
+
+# MicroPython / ESP32 artifacts
+*.bin
+*.uf2
+*.elf
+*.map
+*.hex
+*.mpy
+firmware/
+
+# Project generated reports/exports
+reports/
+exports/

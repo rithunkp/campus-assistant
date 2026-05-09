@@ -1,0 +1,6 @@
+{
+  "rooms": [
+    { "room_id": "A101", "name": "Room A101", "capacity": 30, "x": 80, "y": 60, "width": 120, "height": 90 },
+    { "room_id": "A102", "name": "Room A102", "capacity": 28, "x": 260, "y": 60, "width": 120, "height": 90 }
+  ]
+}
