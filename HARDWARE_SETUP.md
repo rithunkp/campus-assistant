@@ -72,6 +72,14 @@ The QR phone page is served by the laptop at:
 http://<laptop-ip>:8080/route?room=<room_id>
 ```
 
+The faculty phone notification page is served by the laptop at:
+
+```text
+http://<laptop-ip>:8080/faculty?faculty=FAC001
+```
+
+Keep this page open on the faculty phone during the demo. When the kiosk sends a meeting request, the page shows the request, attempts a short vibration/sound alert, and lets the faculty tap Available or Busy.
+
 If the QR page does not open on the phone, check that the phone and laptop are on the same Wi-Fi/hotspot and that Windows Firewall allows Python on the private network.
 
 ## ESP32 Shared Config

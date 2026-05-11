@@ -6,12 +6,14 @@ import html
 import json
 import socket
 import threading
+import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any, Callable
 from urllib.parse import parse_qs, urlparse
 
 
 SnapshotProvider = Callable[[], dict[str, Any]]
+FacultyStatusUpdater = Callable[[str, str], None]
 
 CW = 900
 CH = 600
@@ -27,13 +29,16 @@ KIOSK_POINT = {"x": CW / 2, "y": CH / 2}
 class RouteServer:
     """Serve a mobile-friendly selected-room route page from the kiosk laptop."""
 
-    def __init__(self, snapshot_provider: SnapshotProvider, port: int = 8080) -> None:
+    def __init__(self, snapshot_provider: SnapshotProvider, port: int = 8080, faculty_status_updater: FacultyStatusUpdater | None = None) -> None:
         self.snapshot_provider = snapshot_provider
+        self.faculty_status_updater = faculty_status_updater
         self.port = port
         self.host = "0.0.0.0"
         self.lan_ip = get_lan_ip()
         self._httpd: ThreadingHTTPServer | None = None
         self._thread: threading.Thread | None = None
+        self._faculty_requests: dict[str, dict[str, Any]] = {}
+        self._lock = threading.RLock()
 
     @property
     def base_url(self) -> str:
@@ -42,14 +47,59 @@ class RouteServer:
     def route_url(self, room_id: str) -> str:
         return f"{self.base_url}/route?room={room_id}"
 
+    def faculty_url(self, faculty_id: str) -> str:
+        return f"{self.base_url}/faculty?faculty={faculty_id}"
+
+    def record_faculty_request(self, faculty_id: str, student_msg: str, ts: int) -> None:
+        with self._lock:
+            self._faculty_requests[faculty_id] = {
+                "faculty_id": faculty_id,
+                "student_msg": student_msg,
+                "ts": ts,
+                "received_at": time.time(),
+                "active": True,
+            }
+
+    def clear_faculty_request(self, faculty_id: str) -> None:
+        with self._lock:
+            request = self._faculty_requests.get(faculty_id)
+            if request is not None:
+                request["active"] = False
+
+    def faculty_request_snapshot(self, faculty_id: str) -> dict[str, Any] | None:
+        with self._lock:
+            request = self._faculty_requests.get(faculty_id)
+            return dict(request) if request is not None else None
+
     def start(self) -> None:
         provider = self.snapshot_provider
+        server = self
 
         class Handler(BaseHTTPRequestHandler):
             def do_GET(self) -> None:  # noqa: N802 - stdlib callback name
                 parsed = urlparse(self.path)
                 if parsed.path == "/health":
                     self._send_json({"ok": True})
+                    return
+                if parsed.path == "/api/faculty":
+                    query = parse_qs(parsed.query)
+                    faculty_id = query.get("faculty", [""])[0]
+                    self._send_json(build_faculty_payload(provider(), server.faculty_request_snapshot(faculty_id), faculty_id))
+                    return
+                if parsed.path == "/faculty":
+                    query = parse_qs(parsed.query)
+                    faculty_id = query.get("faculty", [""])[0]
+                    snapshot = provider()
+                    faculty = snapshot.get("faculty", {})
+                    if not faculty_id and faculty:
+                        faculty_id = next(iter(faculty))
+                    page = render_faculty_page(faculty_id, faculty.get(faculty_id, {}), server.base_url)
+                    payload = page.encode("utf-8")
+                    self.send_response(200)
+                    self.send_header("Content-Type", "text/html; charset=utf-8")
+                    self.send_header("Content-Length", str(len(payload)))
+                    self.end_headers()
+                    self.wfile.write(payload)
                     return
                 if parsed.path != "/route":
                     self.send_response(302)
@@ -70,6 +120,29 @@ class RouteServer:
                 self.send_header("Content-Length", str(len(payload)))
                 self.end_headers()
                 self.wfile.write(payload)
+
+            def do_POST(self) -> None:  # noqa: N802 - stdlib callback name
+                parsed = urlparse(self.path)
+                if parsed.path != "/api/faculty/status":
+                    self.send_error(404)
+                    return
+                length = int(self.headers.get("Content-Length", "0") or 0)
+                raw_body = self.rfile.read(length).decode("utf-8") if length else "{}"
+                try:
+                    payload = json.loads(raw_body)
+                except json.JSONDecodeError:
+                    self.send_error(400, "Invalid JSON")
+                    return
+                faculty_id = str(payload.get("faculty_id", ""))
+                status = str(payload.get("status", "AVAILABLE")).upper()
+                if not faculty_id:
+                    self.send_error(400, "faculty_id is required")
+                    return
+                status = "BUSY" if status == "BUSY" else "AVAILABLE"
+                if server.faculty_status_updater is not None:
+                    server.faculty_status_updater(faculty_id, status)
+                server.clear_faculty_request(faculty_id)
+                self._send_json({"ok": True, "faculty_id": faculty_id, "status": status})
 
             def log_message(self, fmt: str, *args: object) -> None:
                 return
@@ -147,6 +220,147 @@ ol{{padding-left:22px;margin:0;}} ol li{{padding:8px 0;color:#dce7f7;}}
 <div class='card route'>{route}</div>
 <div class='card'><h2>Faculty status</h2><ul class='faculty-list'>{faculty_rows}</ul></div>
 </main></body></html>"""
+
+
+def build_faculty_payload(snapshot: dict[str, Any], request: dict[str, Any] | None, faculty_id: str) -> dict[str, Any]:
+    faculty = snapshot.get("faculty", {})
+    member = faculty.get(faculty_id, {})
+    active_request = request if request and request.get("active") else None
+    return {
+        "faculty_id": faculty_id,
+        "name": str(member.get("name", faculty_id or "Faculty")),
+        "dept": str(member.get("dept", "General")),
+        "room": str(member.get("room", "Unknown")),
+        "status": str(member.get("status", "AVAILABLE")).upper(),
+        "request": active_request,
+        "server_time": time.time(),
+    }
+
+
+def render_faculty_page(faculty_id: str, faculty: dict[str, Any], base_url: str) -> str:
+    name = html.escape(str(faculty.get("name", faculty_id or "Faculty")))
+    dept = html.escape(str(faculty.get("dept", "General")))
+    room = html.escape(str(faculty.get("room", "Unknown")))
+    status = html.escape(str(faculty.get("status", "AVAILABLE")).upper())
+    faculty_id_js = json.dumps(faculty_id)
+    base_url_js = json.dumps(base_url)
+    return f"""<!doctype html>
+<html lang='en'>
+<head>
+<meta charset='utf-8'>
+<meta name='viewport' content='width=device-width, initial-scale=1'>
+<title>{name} faculty panel</title>
+<style>
+:root{{color-scheme:dark;}}
+*{{box-sizing:border-box;}}
+body{{margin:0;font-family:Arial,sans-serif;background:#0f1117;color:#edf5ff;}}
+main{{min-height:100vh;padding:20px;display:flex;flex-direction:column;gap:16px;max-width:560px;margin:0 auto;}}
+.top{{padding:22px 0 4px;}}
+h1{{font-size:34px;line-height:1.05;margin:0 0 8px;}}
+.muted{{color:#9fb0c9;}}
+.panel{{background:#161b27;border:1px solid #2a3040;border-radius:18px;padding:18px;}}
+.status{{display:inline-flex;align-items:center;gap:8px;padding:8px 12px;border-radius:999px;font-weight:700;background:#14301f;color:#73df86;}}
+.status.busy{{background:#3a1515;color:#ff7777;}}
+.dot{{width:10px;height:10px;border-radius:50%;background:currentColor;}}
+.request{{border-color:#378add;background:#132338;box-shadow:0 0 0 1px rgba(55,138,221,.35);}}
+.request h2{{font-size:28px;margin:0 0 10px;}}
+.message{{font-size:20px;line-height:1.45;margin:12px 0;color:#dbe9fb;}}
+.empty{{min-height:220px;display:flex;flex-direction:column;justify-content:center;align-items:flex-start;gap:10px;}}
+.actions{{display:grid;grid-template-columns:1fr 1fr;gap:12px;margin-top:16px;}}
+button{{border:0;border-radius:14px;padding:16px 12px;font-size:17px;font-weight:700;color:white;}}
+.available{{background:#247a3a;}}
+.busy{{background:#9f3030;}}
+.ghost{{background:#223044;color:#d6e4f5;}}
+.pulse{{animation:pulse 1s ease-in-out infinite alternate;}}
+@keyframes pulse{{from{{transform:scale(1);}}to{{transform:scale(1.018);}}}}
+</style>
+</head>
+<body>
+<main>
+  <section class='top'>
+    <h1>{name}</h1>
+    <div class='muted'>{dept} - Room {room}</div>
+  </section>
+  <section class='panel'>
+    <span id='status' class='status'><span class='dot'></span><span>{status}</span></span>
+    <p id='sync' class='muted'>Waiting for kiosk updates...</p>
+  </section>
+  <section id='requestCard' class='panel empty'>
+    <h2>No active request</h2>
+    <p class='muted'>Keep this page open during the demo. New kiosk requests will appear here.</p>
+  </section>
+</main>
+<script>
+const facultyId = {faculty_id_js};
+const baseUrl = {base_url_js};
+let lastRequestTs = 0;
+
+function setStatus(status) {{
+  const pill = document.getElementById('status');
+  pill.classList.toggle('busy', status === 'BUSY');
+  pill.querySelector('span:last-child').textContent = status;
+}}
+
+function notifyOnce(request) {{
+  if (!request || request.ts === lastRequestTs) return;
+  lastRequestTs = request.ts;
+  if (navigator.vibrate) navigator.vibrate([180, 80, 180]);
+  try {{
+    const ctx = new (window.AudioContext || window.webkitAudioContext)();
+    const osc = ctx.createOscillator();
+    const gain = ctx.createGain();
+    osc.frequency.value = 880;
+    gain.gain.value = 0.08;
+    osc.connect(gain);
+    gain.connect(ctx.destination);
+    osc.start();
+    setTimeout(() => {{ osc.stop(); ctx.close(); }}, 180);
+  }} catch (err) {{}}
+}}
+
+async function setFacultyStatus(status) {{
+  await fetch(`${{baseUrl}}/api/faculty/status`, {{
+    method: 'POST',
+    headers: {{'Content-Type': 'application/json'}},
+    body: JSON.stringify({{faculty_id: facultyId, status}})
+  }});
+  await refresh();
+}}
+
+function render(data) {{
+  setStatus(data.status || 'AVAILABLE');
+  document.getElementById('sync').textContent = `Last sync ${{new Date().toLocaleTimeString()}}`;
+  const card = document.getElementById('requestCard');
+  if (data.request) {{
+    notifyOnce(data.request);
+    card.className = 'panel request pulse';
+    card.innerHTML = `
+      <h2>Meeting request</h2>
+      <div class="message">${{data.request.student_msg || 'Student is requesting a meeting.'}}</div>
+      <div class="muted">Received ${{new Date((data.request.ts || Date.now())).toLocaleTimeString()}}</div>
+      <div class="actions">
+        <button class="available" onclick="setFacultyStatus('AVAILABLE')">Available</button>
+        <button class="busy" onclick="setFacultyStatus('BUSY')">Busy</button>
+      </div>`;
+  }} else {{
+    card.className = 'panel empty';
+    card.innerHTML = `
+      <h2>No active request</h2>
+      <p class="muted">Keep this page open during the demo. New kiosk requests will appear here.</p>
+      <button class="ghost" onclick="setFacultyStatus('AVAILABLE')">Mark available</button>`;
+  }}
+}}
+
+async function refresh() {{
+  const res = await fetch(`${{baseUrl}}/api/faculty?faculty=${{encodeURIComponent(facultyId)}}`, {{cache: 'no-store'}});
+  render(await res.json());
+}}
+
+refresh();
+setInterval(refresh, 1000);
+</script>
+</body>
+</html>"""
 
 
 def room_rect(room: dict[str, Any]) -> dict[str, float]:

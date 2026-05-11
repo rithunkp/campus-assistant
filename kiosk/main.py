@@ -64,7 +64,7 @@ def main() -> None:
     state.configure_rooms(room_layout)
     state.configure_faculty(faculty_layout)
 
-    route_server = RouteServer(state.snapshot, port=args.route_port)
+    route_server = RouteServer(state.snapshot, port=args.route_port, faculty_status_updater=state.update_faculty_status)
     route_server.start()
 
     ui = KioskUI(
@@ -151,12 +151,13 @@ def main() -> None:
             elif action.get("type") == "faculty_request":
                 message = FacultyRequestMessage(faculty_id=str(action["faculty_id"]), student_msg=str(action["student_msg"]), ts=int(action["ts"]))
                 state.update_faculty_status(message.faculty_id, "BUSY")
+                route_server.record_faculty_request(message.faculty_id, message.student_msg, message.ts)
                 with faculty_request_lock:
                     faculty_request_deadlines[message.faculty_id] = time.time() + 7.0
                 if mqtt_client is not None and hardware["mqtt_connected"]:
                     try:
                         mqtt_client.publish(f"campus/faculty/{message.faculty_id}/request", message)
-                        hardware["message"] = f"Faculty request sent to {message.faculty_id}"
+                        hardware["message"] = f"Faculty request sent to {message.faculty_id}; phone page: {route_server.faculty_url(message.faculty_id)}"
                     except Exception as exc:
                         hardware["message"] = f"Faculty publish failed: {exc}"
                         state.update_faculty_status(message.faculty_id, "AVAILABLE")
