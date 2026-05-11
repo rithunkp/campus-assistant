@@ -5,7 +5,7 @@ This project is now set up for a presentation demo with one laptop kiosk and two
 ## Demo Architecture
 
 - Laptop: runs Mosquitto MQTT broker, Python kiosk UI, webcam gesture tracking, simulator fallback, and phone QR route server.
-- ESP32 1: classroom checker. It counts people using entry and exit IR sensors and publishes room occupancy.
+- ESP32 1: classroom checker. It counts people at one door using outer and inner IR sensor order and publishes room occupancy.
 - ESP32 2: faculty panel. It listens for faculty meeting requests and turns on an LED and buzzer.
 - Phone: joins the same Wi-Fi or laptop hotspot, scans the kiosk QR, and opens the selected room route page.
 
@@ -103,16 +103,17 @@ Use `esp32/classroom_node.py`.
 
 | Component | ESP32 Pin |
 |---|---|
-| Entry IR sensor digital output | GPIO 14 |
-| Exit IR sensor digital output | GPIO 27 |
+| Outer/hallway-side IR sensor digital output | GPIO 14 |
+| Inner/classroom-side IR sensor digital output | GPIO 27 |
 | Heartbeat LED | GPIO 2 |
 | Sensor GND | ESP32 GND |
 | Sensor VCC | 3.3V or 5V as required by sensor module |
 
 Behavior:
 
-- Entry trigger increments occupancy.
-- Exit trigger decrements occupancy but never below zero.
+- Outer then inner increments occupancy.
+- Inner then outer decrements occupancy but never below zero.
+- If only one sensor triggers, the partial sequence is ignored after about 1.5 seconds.
 - Occupancy publishes to `campus/classroom/N01/occupancy` by default.
 - LED blinks every 2 seconds while running.
 
@@ -178,7 +179,7 @@ Before presentation:
 4. Select a room on Map using mouse or gesture cursor.
 5. Open QR page and scan with phone.
 6. Confirm phone opens selected route.
-7. Connect classroom ESP and trigger entry/exit sensors.
+7. Connect classroom ESP and trigger outer then inner to count entry, then inner then outer to count exit.
 8. Confirm the matching room count changes on kiosk.
 9. Connect faculty ESP and send request from Faculty page.
 10. Confirm buzzer and LED activate.

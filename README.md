@@ -3,7 +3,7 @@
 This project provides a gesture-driven campus kiosk written in Python 3.10+ and two ESP32 MicroPython node roles:
 
 - `kiosk/`: webcam gesture recognition, MQTT integration, campus state store, and 1080p pygame kiosk UI
-- `esp32/classroom_node.py`: classroom occupancy publisher using entry and exit IR sensors
+- `esp32/classroom_node.py`: classroom occupancy publisher using outer and inner single-door IR sensors
 - `esp32/faculty_node.py`: faculty request notification panel with LED and buzzer
 
 ## 1. Kiosk Setup
@@ -166,8 +166,8 @@ Before copying files, edit `esp32/config.py` with your Wi-Fi credentials, MQTT b
 
 ### Classroom ESP32
 
-- IR sensor entry output -> GPIO `14`
-- IR sensor exit output -> GPIO `27`
+- Outer/hallway-side IR sensor output -> GPIO `14`
+- Inner/classroom-side IR sensor output -> GPIO `27`
 - Heartbeat LED -> GPIO `2`
 - Sensor grounds -> ESP32 GND
 - Sensor VCC -> suitable `3.3V` or `5V` as required by the module
@@ -209,8 +209,8 @@ Before copying files, edit `esp32/config.py` with your Wi-Fi credentials, MQTT b
 ### Classroom node
 
 1. Power the ESP32 and verify the LED on GPIO `2` blinks every 2 seconds.
-2. Trigger the entry sensor and confirm occupancy increments.
-3. Trigger the exit sensor and confirm occupancy decrements but never below zero.
+2. Trigger the outer sensor then the inner sensor and confirm occupancy increments.
+3. Trigger the inner sensor then the outer sensor and confirm occupancy decrements but never below zero.
 4. Verify an MQTT message is sent immediately on a count change and at least every 5 seconds while running.
 
 ### Faculty node

@@ -347,7 +347,10 @@ function render(data) {{
     card.innerHTML = `
       <h2>No active request</h2>
       <p class="muted">Keep this page open during the demo. New kiosk requests will appear here.</p>
-      <button class="ghost" onclick="setFacultyStatus('AVAILABLE')">Mark available</button>`;
+      <div class="actions">
+        <button class="available" onclick="setFacultyStatus('AVAILABLE')">Mark available</button>
+        <button class="busy" onclick="setFacultyStatus('BUSY')">Mark busy</button>
+      </div>`;
   }}
 }}
 

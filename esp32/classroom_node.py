@@ -1,8 +1,8 @@
 """MicroPython classroom occupancy node for an ESP32.
 
-The node counts entry and exit events from digital IR sensors, publishes
-occupancy updates to MQTT, and uses a software watchdog policy to reboot if
-MQTT QoS acknowledgements stop arriving for too long.
+The node counts single-door entry and exit events from two IR sensors,
+publishes occupancy updates to MQTT, and uses a software watchdog policy to
+reboot if MQTT QoS acknowledgements stop arriving for too long.
 """
 
 import machine
@@ -18,32 +18,37 @@ from umqtt.simple import MQTTClient
 from config import CAPACITY_THRESHOLD, MQTT_BROKER, MQTT_PORT, ROOM_ID, WIFI_PASS, WIFI_SSID
 
 
-ENTRY_PIN = 14
-EXIT_PIN = 27
+OUTER_SENSOR_PIN = 14
+INNER_SENSOR_PIN = 27
 HEARTBEAT_LED_PIN = 2
 DEBOUNCE_MS = 300
+SEQUENCE_TIMEOUT_MS = 1500
 PUBLISH_INTERVAL_MS = 5000
 WATCHDOG_LIMIT_MS = 60000
 HEARTBEAT_PERIOD_MS = 2000
 SENSOR_ACTIVE_STATE = 0
+OUTER_SENSOR = "outer"
+INNER_SENSOR = "inner"
 
 
 class ClassroomNode:
-    """Monitor entry/exit sensors and publish occupancy to the campus broker."""
+    """Monitor door sensor order and publish occupancy to the campus broker."""
 
     def __init__(self) -> None:
         """Initialise pins, counters, Wi-Fi, and MQTT client state."""
-        self.entry_sensor = Pin(ENTRY_PIN, Pin.IN, Pin.PULL_UP)
-        self.exit_sensor = Pin(EXIT_PIN, Pin.IN, Pin.PULL_UP)
+        self.outer_sensor = Pin(OUTER_SENSOR_PIN, Pin.IN, Pin.PULL_UP)
+        self.inner_sensor = Pin(INNER_SENSOR_PIN, Pin.IN, Pin.PULL_UP)
         self.heartbeat_led = Pin(HEARTBEAT_LED_PIN, Pin.OUT)
         self.occupancy_count = 0
-        self.last_entry_trigger_ms = 0
-        self.last_exit_trigger_ms = 0
+        self.last_outer_trigger_ms = 0
+        self.last_inner_trigger_ms = 0
+        self.pending_sensor = None
+        self.pending_sensor_ms = 0
         self.last_publish_ms = 0
         self.last_ack_ms = time.ticks_ms()
         self.last_heartbeat_ms = 0
-        self.entry_last_state = self.entry_sensor.value()
-        self.exit_last_state = self.exit_sensor.value()
+        self.outer_last_state = self.outer_sensor.value()
+        self.inner_last_state = self.inner_sensor.value()
         self.client = None
         try:
             self.wdt = machine.WDT(timeout=8000)
@@ -98,22 +103,48 @@ class ClassroomNode:
         self.last_ack_ms = self.last_publish_ms
 
     def update_from_sensors(self) -> None:
-        """Detect sensor activation edges with debounce."""
+        """Detect outer-inner or inner-outer activation sequences."""
         now = time.ticks_ms()
 
-        entry_state = self.entry_sensor.value()
-        if entry_state == SENSOR_ACTIVE_STATE and self.entry_last_state != SENSOR_ACTIVE_STATE and time.ticks_diff(now, self.last_entry_trigger_ms) > DEBOUNCE_MS:
-            self.occupancy_count += 1
-            self.last_entry_trigger_ms = now
-            self.publish_occupancy()
-        self.entry_last_state = entry_state
+        if self.pending_sensor is not None and time.ticks_diff(now, self.pending_sensor_ms) > SEQUENCE_TIMEOUT_MS:
+            self.pending_sensor = None
 
-        exit_state = self.exit_sensor.value()
-        if exit_state == SENSOR_ACTIVE_STATE and self.exit_last_state != SENSOR_ACTIVE_STATE and time.ticks_diff(now, self.last_exit_trigger_ms) > DEBOUNCE_MS:
-            self.occupancy_count = max(0, self.occupancy_count - 1)
-            self.last_exit_trigger_ms = now
+        outer_state = self.outer_sensor.value()
+        if outer_state == SENSOR_ACTIVE_STATE and self.outer_last_state != SENSOR_ACTIVE_STATE and time.ticks_diff(now, self.last_outer_trigger_ms) > DEBOUNCE_MS:
+            self.last_outer_trigger_ms = now
+            self.record_sensor_edge(OUTER_SENSOR, now)
+        self.outer_last_state = outer_state
+
+        inner_state = self.inner_sensor.value()
+        if inner_state == SENSOR_ACTIVE_STATE and self.inner_last_state != SENSOR_ACTIVE_STATE and time.ticks_diff(now, self.last_inner_trigger_ms) > DEBOUNCE_MS:
+            self.last_inner_trigger_ms = now
+            self.record_sensor_edge(INNER_SENSOR, now)
+        self.inner_last_state = inner_state
+
+    def record_sensor_edge(self, sensor_name: str, now: int) -> None:
+        """Count direction only after the opposite sensor confirms the sequence."""
+        if self.pending_sensor is None:
+            self.pending_sensor = sensor_name
+            self.pending_sensor_ms = now
+            return
+
+        if self.pending_sensor == sensor_name:
+            self.pending_sensor_ms = now
+            return
+
+        if time.ticks_diff(now, self.pending_sensor_ms) > SEQUENCE_TIMEOUT_MS:
+            self.pending_sensor = sensor_name
+            self.pending_sensor_ms = now
+            return
+
+        if self.pending_sensor == OUTER_SENSOR and sensor_name == INNER_SENSOR:
+            self.occupancy_count += 1
             self.publish_occupancy()
-        self.exit_last_state = exit_state
+        elif self.pending_sensor == INNER_SENSOR and sensor_name == OUTER_SENSOR:
+            self.occupancy_count = max(0, self.occupancy_count - 1)
+            self.publish_occupancy()
+
+        self.pending_sensor = None
 
     def update_status_light(self) -> None:
         """Keep D2/GPIO2 on when the room is full, otherwise blink as heartbeat."""
