@@ -54,6 +54,8 @@ def main() -> None:
     args = parse_args()
     stop_event = threading.Event()
     hardware = {"mqtt_connected": False, "last_classroom_update": 0.0, "last_faculty_ack": 0.0, "simulator": args.simulator, "message": "Starting kiosk"}
+    faculty_request_deadlines: dict[str, float] = {}
+    faculty_request_lock = threading.Lock()
 
     room_layout = load_layout(args.room_layout, "rooms")
     faculty_layout = load_layout(args.faculty_layout, "faculty")
@@ -148,13 +150,20 @@ def main() -> None:
                 hardware["message"] = "Simulator enabled" if hardware["simulator"] else "Simulator disabled"
             elif action.get("type") == "faculty_request":
                 message = FacultyRequestMessage(faculty_id=str(action["faculty_id"]), student_msg=str(action["student_msg"]), ts=int(action["ts"]))
+                state.update_faculty_status(message.faculty_id, "BUSY")
+                with faculty_request_lock:
+                    faculty_request_deadlines[message.faculty_id] = time.time() + 7.0
                 if mqtt_client is not None and hardware["mqtt_connected"]:
                     try:
                         mqtt_client.publish(f"campus/faculty/{message.faculty_id}/request", message)
                         hardware["message"] = f"Faculty request sent to {message.faculty_id}"
                     except Exception as exc:
                         hardware["message"] = f"Faculty publish failed: {exc}"
-                state.update_faculty_status(message.faculty_id, "BUSY")
+                        state.update_faculty_status(message.faculty_id, "AVAILABLE")
+                        with faculty_request_lock:
+                            faculty_request_deadlines.pop(message.faculty_id, None)
+                else:
+                    hardware["message"] = "Faculty request queued locally; MQTT is offline"
 
     def simulator_loop() -> None:
         tick = 0
@@ -170,9 +179,24 @@ def main() -> None:
                 hardware["last_classroom_update"] = time.time()
                 if faculty_ids and tick % 8 == 0:
                     fid = faculty_ids[(tick // 8) % len(faculty_ids)]
-                    state.update_faculty_status(fid, "BUSY" if tick % 16 == 0 else "AVAILABLE")
+                    with faculty_request_lock:
+                        request_pending = fid in faculty_request_deadlines
+                    if not request_pending:
+                        state.update_faculty_status(fid, "BUSY" if tick % 16 == 0 else "AVAILABLE")
                 tick += 1
             time.sleep(2.0)
+
+    def faculty_timeout_loop() -> None:
+        while not stop_event.is_set():
+            now = time.time()
+            with faculty_request_lock:
+                expired = [faculty_id for faculty_id, deadline in faculty_request_deadlines.items() if now >= deadline]
+                for faculty_id in expired:
+                    faculty_request_deadlines.pop(faculty_id, None)
+            for faculty_id in expired:
+                state.update_faculty_status(faculty_id, "AVAILABLE")
+                hardware["message"] = f"Faculty request timed out for {faculty_id}; returning to available"
+            time.sleep(0.25)
 
     def occupancy_callback(topic: str, payload: dict[str, Any]) -> None:
         try:
@@ -188,6 +212,8 @@ def main() -> None:
         status = "AVAILABLE" if topic.endswith("/ack") else str(payload.get("status", "AVAILABLE")).upper()
         state.update_faculty_status(faculty_id, "BUSY" if status == "BUSY" else "AVAILABLE")
         if topic.endswith("/ack"):
+            with faculty_request_lock:
+                faculty_request_deadlines.pop(faculty_id, None)
             hardware["last_faculty_ack"] = time.time()
             hardware["message"] = f"Faculty acknowledgement received from {faculty_id}"
 
@@ -201,6 +227,7 @@ def main() -> None:
         threading.Thread(target=push_state_loop, daemon=True, name="state-loop"),
         threading.Thread(target=action_loop, daemon=True, name="action-loop"),
         threading.Thread(target=simulator_loop, daemon=True, name="simulator-loop"),
+        threading.Thread(target=faculty_timeout_loop, daemon=True, name="faculty-timeout-loop"),
     ]
     for thread in threads:
         thread.start()

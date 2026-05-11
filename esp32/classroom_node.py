@@ -15,7 +15,7 @@ import ntptime
 from machine import Pin
 from umqtt.simple import MQTTClient
 
-from config import MQTT_BROKER, MQTT_PORT, ROOM_ID, WIFI_PASS, WIFI_SSID
+from config import CAPACITY_THRESHOLD, MQTT_BROKER, MQTT_PORT, ROOM_ID, WIFI_PASS, WIFI_SSID
 
 
 ENTRY_PIN = 14
@@ -25,6 +25,7 @@ DEBOUNCE_MS = 300
 PUBLISH_INTERVAL_MS = 5000
 WATCHDOG_LIMIT_MS = 60000
 HEARTBEAT_PERIOD_MS = 2000
+SENSOR_ACTIVE_STATE = 0
 
 
 class ClassroomNode:
@@ -97,25 +98,29 @@ class ClassroomNode:
         self.last_ack_ms = self.last_publish_ms
 
     def update_from_sensors(self) -> None:
-        """Detect rising edges on entry and exit sensors with debounce."""
+        """Detect sensor activation edges with debounce."""
         now = time.ticks_ms()
 
         entry_state = self.entry_sensor.value()
-        if entry_state == 1 and self.entry_last_state == 0 and time.ticks_diff(now, self.last_entry_trigger_ms) > DEBOUNCE_MS:
+        if entry_state == SENSOR_ACTIVE_STATE and self.entry_last_state != SENSOR_ACTIVE_STATE and time.ticks_diff(now, self.last_entry_trigger_ms) > DEBOUNCE_MS:
             self.occupancy_count += 1
             self.last_entry_trigger_ms = now
             self.publish_occupancy()
         self.entry_last_state = entry_state
 
         exit_state = self.exit_sensor.value()
-        if exit_state == 1 and self.exit_last_state == 0 and time.ticks_diff(now, self.last_exit_trigger_ms) > DEBOUNCE_MS:
+        if exit_state == SENSOR_ACTIVE_STATE and self.exit_last_state != SENSOR_ACTIVE_STATE and time.ticks_diff(now, self.last_exit_trigger_ms) > DEBOUNCE_MS:
             self.occupancy_count = max(0, self.occupancy_count - 1)
             self.last_exit_trigger_ms = now
             self.publish_occupancy()
         self.exit_last_state = exit_state
 
-    def heartbeat(self) -> None:
-        """Blink the onboard LED every 2 seconds when healthy."""
+    def update_status_light(self) -> None:
+        """Keep D2/GPIO2 on when the room is full, otherwise blink as heartbeat."""
+        if self.occupancy_count >= CAPACITY_THRESHOLD:
+            self.heartbeat_led.on()
+            return
+
         now = time.ticks_ms()
         if time.ticks_diff(now, self.last_heartbeat_ms) >= HEARTBEAT_PERIOD_MS:
             self.heartbeat_led.on()
@@ -148,7 +153,7 @@ class ClassroomNode:
             try:
                 self.update_from_sensors()
                 self.ensure_periodic_publish()
-                self.heartbeat()
+                self.update_status_light()
                 self.watchdog_check()
                 time.sleep_ms(50)
             except Exception:

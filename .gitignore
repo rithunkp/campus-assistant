@@ -11,6 +11,7 @@ htmlcov/
 # Virtual environments
 .venv/
 .venv_demo/
+.venv_esp32/
 venv/
 env/
 ENV/
