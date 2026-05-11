@@ -1,7 +1,8 @@
-mediapipe==0.10.14
+mediapipe==0.10.14; python_version < "3.12"
 opencv-python>=4.8.1.78
 numpy>=1.24.4,<2.0
 paho-mqtt>=1.6.1
 pygame>=2.5.2
 pyttsx3>=2.90
 protobuf>=3.20.3,<5.0.0
+qrcode[pil]>=7.4.2

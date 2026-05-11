@@ -1,9 +1,4 @@
-"""Gesture recognition engine based on MediaPipe Hands and OpenCV.
-
-This module implements a rule-based gesture classifier for kiosk interaction.
-The classifier is intentionally deterministic and does not require any model
-training beyond MediaPipe's hand landmark detector.
-"""
+"""Gesture recognition engine based on MediaPipe Hands and OpenCV."""
 
 from __future__ import annotations
 
@@ -15,17 +10,26 @@ from typing import Any, Callable, Deque, Optional
 import math
 import time
 
-import cv2
-import numpy as np
+try:
+    import cv2
+except ImportError as exc:
+    cv2 = None
+    _CV2_IMPORT_ERROR = exc
+else:
+    _CV2_IMPORT_ERROR = None
+try:
+    import numpy as np
+except ImportError:
+    np = None
 
 try:
-    from mediapipe.python.solutions import hands, drawing_utils
+    from mediapipe.python.solutions import drawing_utils, hands
 except ImportError as exc:
-    raise ImportError(
-        "This project uses the MediaPipe Solutions Hands API, which is not "
-        "available in the currently installed mediapipe build. Reinstall with "
-        "'mediapipe==0.10.14' from requirements.txt and recreate the virtual environment."
-    ) from exc
+    drawing_utils = None
+    hands = None
+    _MEDIAPIPE_IMPORT_ERROR = exc
+else:
+    _MEDIAPIPE_IMPORT_ERROR = None
 
 
 OPEN_PALM = "OPEN_PALM"
@@ -35,11 +39,8 @@ SWIPE_RIGHT = "SWIPE_RIGHT"
 POINT_UP = "POINT_UP"
 POINT_DOWN = "POINT_DOWN"
 PEACE_SIGN = "PEACE_SIGN"
+PINCH_SELECT = "PINCH_SELECT"
 NO_GESTURE = "NO_GESTURE"
-
-TIP_IDS = (4, 8, 12, 16, 20)
-PIP_IDS = (3, 6, 10, 14, 18)
-MCP_IDS = (2, 5, 9, 13, 17)
 
 
 @dataclass(slots=True)
@@ -51,6 +52,18 @@ class GestureResult:
     timestamp: float
 
 
+@dataclass(slots=True)
+class PointerResult:
+    """Continuous fingertip pointer state for kiosk cursor control."""
+
+    x: float
+    y: float
+    pinching: bool
+    just_pinched: bool
+    present: bool
+    timestamp: float
+
+
 class GestureEngine:
     """Capture webcam frames, classify gestures, and provide annotated output."""
 
@@ -59,12 +72,21 @@ class GestureEngine:
         camera_index: int = 0,
         frame_width: int = 640,
         frame_height: int = 480,
-        stability_frames: int = 12,
+        stability_frames: int = 22,
         max_num_hands: int = 1,
         min_detection_confidence: float = 0.5,
         min_tracking_confidence: float = 0.5,
     ) -> None:
         """Initialise the MediaPipe pipeline and webcam capture."""
+        if cv2 is None:
+            raise ImportError(
+                "Camera gestures require OpenCV. Install requirements.txt, or run the kiosk with --no-gesture."
+            ) from _CV2_IMPORT_ERROR
+        if hands is None:
+            raise ImportError(
+                "Camera gestures require MediaPipe. Use Python 3.10 or 3.11, then install "
+                "requirements.txt. You can still run the kiosk with --no-gesture."
+            ) from _MEDIAPIPE_IMPORT_ERROR
         self.camera_index = camera_index
         self.frame_width = frame_width
         self.frame_height = frame_height
@@ -86,9 +108,9 @@ class GestureEngine:
         self._last_fired_gesture = NO_GESTURE
         self._latest_frame: Optional[np.ndarray] = None
         self._latest_result: Optional[GestureResult] = None
+        self._latest_pointer = PointerResult(0.5, 0.5, False, False, False, time.time())
+        self._was_pinching = False
         self._frame_lock = Lock()
-        # Keep a slightly longer motion trail so dynamic swipe gestures can
-        # accumulate enough evidence across consecutive frames.
         self._motion_history: Deque[tuple[float, float, float]] = deque(maxlen=16)
 
     def close(self) -> None:
@@ -105,6 +127,11 @@ class GestureEngine:
     def get_latest_result(self) -> Optional[GestureResult]:
         """Return the most recent stable gesture result."""
         return self._latest_result
+
+    def get_latest_pointer(self) -> PointerResult:
+        """Return the latest fingertip pointer state."""
+        with self._frame_lock:
+            return self._latest_pointer
 
     def process_next_frame(self) -> tuple[np.ndarray, Optional[GestureResult]]:
         """Read, classify, annotate, and return the next webcam frame."""
@@ -128,13 +155,27 @@ class GestureEngine:
                 else "Right"
             )
             label, confidence = self._classify_gesture(hand_landmarks, handedness)
+            pointer = self._update_pointer(hand_landmarks)
             stable_result = self._update_stability(label, confidence)
+            if pointer.just_pinched:
+                stable_result = GestureResult(PINCH_SELECT, 0.99, pointer.timestamp)
             self._draw_landmarks(frame, hand_landmarks, label, confidence)
+            self._draw_pointer_status(frame, pointer)
         else:
             self._motion_history.clear()
             self._candidate_gesture = NO_GESTURE
             self._candidate_frames = 0
             self._last_fired_gesture = NO_GESTURE
+            self._was_pinching = False
+            with self._frame_lock:
+                self._latest_pointer = PointerResult(
+                    self._latest_pointer.x,
+                    self._latest_pointer.y,
+                    False,
+                    False,
+                    False,
+                    time.time(),
+                )
             self._draw_status(frame, NO_GESTURE, 0.0)
 
         with self._frame_lock:
@@ -147,6 +188,7 @@ class GestureEngine:
     def run(
         self,
         on_gesture: Optional[Callable[[GestureResult], None]] = None,
+        on_pointer: Optional[Callable[[PointerResult], None]] = None,
         stop_flag: Optional[Callable[[], bool]] = None,
     ) -> None:
         """Run the capture loop until a stop function returns True."""
@@ -154,22 +196,42 @@ class GestureEngine:
             if stop_flag is not None and stop_flag():
                 break
             _, result = self.process_next_frame()
+            if on_pointer is not None:
+                on_pointer(self.get_latest_pointer())
             if result is not None and on_gesture is not None:
                 on_gesture(result)
 
-    def _classify_gesture(
-        self,
-        hand_landmarks: Any,
-        handedness: str,
-    ) -> tuple[str, float]:
-        """Classify a raw per-frame hand pose into one of the supported gestures."""
+    def _update_pointer(self, hand_landmarks: Any) -> PointerResult:
+        """Track index fingertip and detect thumb-index pinch transitions."""
+        points = hand_landmarks.landmark
+        index_tip = points[8]
+        thumb_tip = points[4]
+        pinch_distance = self._distance(index_tip, thumb_tip)
+        pinching = pinch_distance < 0.045
+        if self._was_pinching and pinch_distance < 0.075:
+            pinching = True
+        just_pinched = pinching and not self._was_pinching
+        self._was_pinching = pinching
+        pointer = PointerResult(
+            x=max(0.0, min(1.0, index_tip.x)),
+            y=max(0.0, min(1.0, index_tip.y)),
+            pinching=pinching,
+            just_pinched=just_pinched,
+            present=True,
+            timestamp=time.time(),
+        )
+        with self._frame_lock:
+            self._latest_pointer = pointer
+        return pointer
+
+    def _classify_gesture(self, hand_landmarks: Any, handedness: str) -> tuple[str, float]:
+        """Classify a raw per-frame hand pose into one supported gesture."""
         points = hand_landmarks.landmark
         finger_states = self._finger_states(points, handedness)
         palm_center = self._palm_center(points)
-        now = time.time()
-        self._motion_history.append((palm_center[0], palm_center[1], now))
+        self._motion_history.append((palm_center[0], palm_center[1], time.time()))
 
-        swipe_gesture, swipe_confidence = self._detect_swipe(points, finger_states)
+        swipe_gesture, swipe_confidence = self._detect_swipe(finger_states)
         if swipe_gesture != NO_GESTURE:
             return swipe_gesture, swipe_confidence
 
@@ -181,52 +243,12 @@ class GestureEngine:
             spread = self._finger_spread(points)
             return OPEN_PALM, min(0.75 + spread, 0.99)
 
-        index_only = (
-            finger_states["index"]
-            and not finger_states["middle"]
-            and not finger_states["ring"]
-            and not finger_states["pinky"]
-        )
-        if index_only:
-            index_tip = points[8]
-            index_pip = points[6]
-            horizontal_offset = abs(index_tip.x - index_pip.x)
-            vertical_delta = index_tip.y - index_pip.y
-            if horizontal_offset < 0.14:
-                if vertical_delta < -0.025:
-                    confidence = min(0.82 + abs(vertical_delta), 0.96)
-                    return POINT_UP, confidence
-                if vertical_delta > 0.025:
-                    confidence = min(0.82 + abs(vertical_delta), 0.96)
-                    return POINT_DOWN, confidence
-
-        peace_sign = (
-            finger_states["index"]
-            and finger_states["middle"]
-            and not finger_states["ring"]
-            and not finger_states["pinky"]
-        )
-        if peace_sign:
-            separation = self._distance(points[8], points[12])
-            confidence = min(0.75 + separation * 2.0, 0.97)
-            return PEACE_SIGN, confidence
-
         return NO_GESTURE, 0.0
 
-    def _finger_states(
-        self,
-        points: list[Any],
-        handedness: str,
-    ) -> dict[str, bool]:
+    def _finger_states(self, points: list[Any], handedness: str) -> dict[str, bool]:
         """Estimate whether each finger is extended using joint geometry."""
         wrist = points[0]
-        states = {
-            "thumb": False,
-            "index": False,
-            "middle": False,
-            "ring": False,
-            "pinky": False,
-        }
+        states = {"thumb": False, "index": False, "middle": False, "ring": False, "pinky": False}
 
         thumb_tip = points[4]
         thumb_ip = points[3]
@@ -237,43 +259,32 @@ class GestureEngine:
         thumb_openness = abs(thumb_tip.x - thumb_ip.x)
         states["thumb"] = thumb_axis > 0.04 and thumb_openness > 0.02 and thumb_depth > thumb_reference
 
-        finger_mapping = {
+        for name, (tip_id, pip_id, mcp_id) in {
             "index": (8, 6, 5),
             "middle": (12, 10, 9),
             "ring": (16, 14, 13),
             "pinky": (20, 18, 17),
-        }
-        for name, (tip_id, pip_id, mcp_id) in finger_mapping.items():
+        }.items():
             tip = points[tip_id]
             pip = points[pip_id]
             mcp = points[mcp_id]
             tip_to_mcp = self._distance(tip, mcp)
             pip_to_mcp = self._distance(pip, mcp)
             wrist_gain = self._distance(tip, wrist) - self._distance(pip, wrist)
-            # Use length and straightness rather than only "tip above pip" so
-            # the index finger can still be recognized when deliberately pointed
-            # downward.
             states[name] = tip_to_mcp > pip_to_mcp + 0.03 and wrist_gain > 0.015
 
         return states
 
-    def _detect_swipe(
-        self,
-        points: list[Any],
-        finger_states: dict[str, bool],
-    ) -> tuple[str, float]:
+    def _detect_swipe(self, finger_states: dict[str, bool]) -> tuple[str, float]:
         """Detect horizontal swipes using short-term palm movement history."""
         if len(self._motion_history) < 6:
             return NO_GESTURE, 0.0
-
-        # Requiring at least a partially open hand reduces false positives while
-        # still allowing natural swipes that do not perfectly extend all fingers.
         extended_non_thumb = sum(1 for key in ("index", "middle", "ring", "pinky") if finger_states[key])
         if extended_non_thumb < 2:
             return NO_GESTURE, 0.0
 
         start_x, start_y, start_ts = self._motion_history[0]
-        mid_x, mid_y, _ = self._motion_history[len(self._motion_history) // 2]
+        mid_x, _, _ = self._motion_history[len(self._motion_history) // 2]
         end_x, end_y, end_ts = self._motion_history[-1]
         duration = max(end_ts - start_ts, 1e-6)
         dx = end_x - start_x
@@ -283,10 +294,7 @@ class GestureEngine:
 
         if abs(dx) < 0.10 or abs(dx) < abs(dy) * 1.2 or velocity < 0.22 or monotonic_motion < 0:
             return NO_GESTURE, 0.0
-
-        gesture = SWIPE_RIGHT if dx > 0 else SWIPE_LEFT
-        confidence = min(0.72 + abs(dx) * 1.3, 0.98)
-        return gesture, confidence
+        return (SWIPE_RIGHT if dx > 0 else SWIPE_LEFT), min(0.72 + abs(dx) * 1.3, 0.98)
 
     def _update_stability(self, gesture_name: str, confidence: float) -> Optional[GestureResult]:
         """Apply a consecutive-frame stability filter before emitting a result."""
@@ -302,32 +310,13 @@ class GestureEngine:
             self._candidate_gesture = gesture_name
             self._candidate_frames = 1
 
-        required_frames = self._required_frames(gesture_name)
+        required_frames = max(10, self.stability_frames // 2) if gesture_name in (SWIPE_LEFT, SWIPE_RIGHT) else self.stability_frames
         if self._candidate_frames >= required_frames and gesture_name != self._last_fired_gesture:
             self._last_fired_gesture = gesture_name
-            return GestureResult(
-                gesture_name=gesture_name,
-                confidence=confidence,
-                timestamp=time.time(),
-            )
-
+            return GestureResult(gesture_name, confidence, time.time())
         return None
 
-    def _required_frames(self, gesture_name: str) -> int:
-        """Return the stability threshold for each gesture class."""
-        if gesture_name in (SWIPE_LEFT, SWIPE_RIGHT):
-            # Swipes are dynamic gestures and should not require a full static
-            # hold to feel responsive.
-            return max(6, self.stability_frames // 2)
-        return self.stability_frames
-
-    def _draw_landmarks(
-        self,
-        frame: np.ndarray,
-        hand_landmarks: Any,
-        gesture_name: str,
-        confidence: float,
-    ) -> None:
+    def _draw_landmarks(self, frame: np.ndarray, hand_landmarks: Any, gesture_name: str, confidence: float) -> None:
         """Render MediaPipe landmarks and a status label on the frame."""
         drawing_utils.draw_landmarks(
             frame,
@@ -341,31 +330,32 @@ class GestureEngine:
     def _draw_status(self, frame: np.ndarray, gesture_name: str, confidence: float) -> None:
         """Draw the current classifier label on top of the webcam feed."""
         label = f"{gesture_name} ({confidence:.2f})"
-        cv2.rectangle(frame, (10, 10), (340, 60), (20, 20, 20), -1)
-        cv2.putText(frame, label, (20, 45), cv2.FONT_HERSHEY_SIMPLEX, 0.85, (255, 255, 255), 2, cv2.LINE_AA)
+        cv2.rectangle(frame, (10, 10), (360, 60), (20, 20, 20), -1)
+        cv2.putText(frame, label, (20, 45), cv2.FONT_HERSHEY_SIMPLEX, 0.8, (255, 255, 255), 2, cv2.LINE_AA)
+
+    def _draw_pointer_status(self, frame: np.ndarray, pointer: PointerResult) -> None:
+        """Draw pointer/pinch state onto the camera preview."""
+        h, w = frame.shape[:2]
+        cx = int(pointer.x * w)
+        cy = int(pointer.y * h)
+        color = (0, 255, 255) if pointer.pinching else (255, 210, 80)
+        cv2.circle(frame, (cx, cy), 10, color, 2)
+        if pointer.just_pinched:
+            cv2.circle(frame, (cx, cy), 22, (0, 255, 255), 3)
 
     @staticmethod
-    def _distance(
-        a: Any,
-        b: Any,
-    ) -> float:
+    def _distance(a: Any, b: Any) -> float:
         """Return Euclidean distance between two landmarks in normalized space."""
         return math.sqrt((a.x - b.x) ** 2 + (a.y - b.y) ** 2 + (a.z - b.z) ** 2)
 
     @staticmethod
-    def _palm_center(
-        points: list[Any],
-    ) -> tuple[float, float]:
+    def _palm_center(points: list[Any]) -> tuple[float, float]:
         """Compute a stable palm center from wrist and MCP joints."""
         indices = (0, 5, 9, 13, 17)
-        x = sum(points[i].x for i in indices) / len(indices)
-        y = sum(points[i].y for i in indices) / len(indices)
-        return x, y
+        return sum(points[i].x for i in indices) / len(indices), sum(points[i].y for i in indices) / len(indices)
 
     @staticmethod
-    def _finger_spread(
-        points: list[Any],
-    ) -> float:
+    def _finger_spread(points: list[Any]) -> float:
         """Estimate how spread the fingers are for open-palm confidence scoring."""
         distances = [
             GestureEngine._distance(points[8], points[12]),
@@ -381,11 +371,11 @@ def _main() -> None:
     try:
         while True:
             frame, result = engine.process_next_frame()
+            pointer = engine.get_latest_pointer()
             if result is not None:
-                print(
-                    f"[{time.strftime('%H:%M:%S')}] "
-                    f"{result.gesture_name} confidence={result.confidence:.2f}"
-                )
+                print(f"[{time.strftime('%H:%M:%S')}] {result.gesture_name} confidence={result.confidence:.2f}")
+            if pointer.just_pinched:
+                print(f"[{time.strftime('%H:%M:%S')}] PINCH at {pointer.x:.2f},{pointer.y:.2f}")
             cv2.imshow("Gesture Engine Test", frame)
             key = cv2.waitKey(1) & 0xFF
             if key in (27, ord("q")):

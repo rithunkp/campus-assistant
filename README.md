@@ -201,9 +201,9 @@ Before copying files, edit `esp32/config.py` with your Wi-Fi credentials, MQTT b
 
 ### Kiosk
 
-1. Run `python -m kiosk.gesture_engine` and verify all seven gestures trigger after being held for at least 12 frames.
+1. Run `python -m kiosk.gesture_engine` and verify fingertip tracking, pinch select, open palm, and fist detection.
 2. Launch the full kiosk and confirm the webcam thumbnail appears in the lower-right corner.
-3. Verify `OPEN_PALM`, `SWIPE_LEFT`, `SWIPE_RIGHT`, `POINT_UP`, `POINT_DOWN`, `FIST`, and `PEACE_SIGN` navigate or act as expected.
+3. Verify pinch selects UI elements, `OPEN_PALM` returns Home, and `FIST` opens Status.
 4. Confirm accessibility mode speaks the active page summary.
 
 ### Classroom node

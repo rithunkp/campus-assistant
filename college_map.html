@@ -1,0 +1,401 @@
+
+<style>
+*{box-sizing:border-box;margin:0;padding:0;}
+#app{width:100%;background:#0f1117;border-radius:12px;overflow:hidden;font-family:sans-serif;user-select:none;}
+#topbar{background:#161b27;border-bottom:1px solid #2a3040;padding:10px 16px;display:flex;align-items:center;gap:8px;flex-wrap:wrap;}
+#topbar .title{font-size:13px;font-weight:700;color:#c8d0e0;flex:1;}
+.tb{padding:5px 13px;font-size:11px;font-weight:700;border-radius:20px;border:1.5px solid #2a3a50;background:transparent;color:#7a8aa0;cursor:pointer;}
+.tb.on{background:#185FA5;border-color:#378ADD;color:#fff;}
+#canvas-wrap{position:relative;overflow:hidden;height:620px;cursor:grab;}
+#canvas-wrap:active{cursor:grabbing;}
+#mapsvg{display:block;transform-origin:0 0;}
+#info{position:absolute;left:12px;top:12px;background:rgba(12,15,24,0.98);border:1px solid #2a3a55;border-radius:10px;padding:12px 14px;width:195px;display:none;z-index:20;}
+#info .ititle{font-size:13px;font-weight:700;color:#d0daf0;margin-bottom:4px;}
+#info .irow{font-size:11px;color:#7a8aa0;line-height:1.75;}
+.ibadge{display:inline-block;margin-top:5px;padding:3px 10px;border-radius:12px;font-size:9px;font-weight:700;}
+.avail{background:#0d2b14;color:#4daa4d;border:1px solid #2d6e2d;}
+.busy{background:#2b0d0d;color:#cc4444;border:1px solid #6e2d2d;}
+#info .navbtn{margin-top:8px;width:100%;padding:7px;font-size:11px;font-weight:700;border-radius:7px;border:none;background:#185FA5;color:#fff;cursor:pointer;}
+#info .navbtn:hover{background:#2870c0;}
+#info .xbtn{float:right;background:none;border:none;color:#5a6a80;cursor:pointer;font-size:15px;}
+#zc{position:absolute;right:12px;top:12px;display:flex;flex-direction:column;gap:4px;z-index:20;}
+.zb{width:30px;height:30px;border-radius:6px;border:1px solid #2a3040;background:rgba(12,15,24,0.9);color:#8090a8;font-size:17px;cursor:pointer;display:flex;align-items:center;justify-content:center;}
+.zb:hover{background:#1a2236;color:#fff;}
+#legend{position:absolute;right:12px;bottom:12px;background:rgba(12,15,24,0.95);border:1px solid #2a3040;border-radius:8px;padding:9px 12px;z-index:20;}
+.lt{font-size:9px;font-weight:700;color:#4a5a70;text-transform:uppercase;letter-spacing:1px;margin-bottom:5px;}
+.li{display:flex;align-items:center;gap:7px;font-size:10px;color:#7a8a9a;margin-bottom:3px;}
+.lsq{width:12px;height:12px;border-radius:2px;flex-shrink:0;}
+#route-info{position:absolute;bottom:12px;left:12px;background:rgba(12,15,24,0.95);border:1px solid #2a3a55;border-radius:8px;padding:8px 12px;font-size:10px;color:#7a8aa0;display:none;z-index:20;max-width:200px;line-height:1.6;}
+</style>
+
+<div id="app">
+  <div id="topbar">
+    <span class="title">Smart Campus Map</span>
+    <button class="tb on" id="btn-gf" onclick="showFloor('ground')">Ground floor</button>
+    <button class="tb" id="btn-ff" onclick="showFloor('first')">First floor</button>
+  </div>
+  <div id="canvas-wrap">
+    <svg id="mapsvg" width="900" height="600"></svg>
+    <div id="info">
+      <button class="xbtn" onclick="closeInfo()">&#x2715;</button>
+      <div class="ititle" id="iname">-</div>
+      <div class="irow" id="irow"></div>
+      <span class="ibadge" id="ibadge"></span><br>
+      <button class="navbtn" onclick="doNav()">Show optimal route</button>
+    </div>
+    <div id="zc">
+      <button class="zb" onclick="zoomBy(1.18)">+</button>
+      <button class="zb" onclick="zoomBy(0.85)">−</button>
+      <button class="zb" onclick="resetView()" style="font-size:12px;">⟳</button>
+    </div>
+    <div id="legend">
+      <div class="lt">Legend</div>
+      <div class="li"><div class="lsq" style="background:#1d2f4d;border:1px solid #378ADD;"></div>Corridor</div>
+      <div class="li"><div class="lsq" style="background:#c0391a;border:1px solid #e24b4b;"></div>Door</div>
+      <div class="li"><div class="lsq" style="background:#0d2b14;border:1px solid #4daa4d;"></div>Available</div>
+      <div class="li"><div class="lsq" style="background:#2b0d0d;border:1px solid #cc4444;"></div>Occupied</div>
+      <div class="li"><div class="lsq" style="background:transparent;border:2px solid #378ADD;border-radius:50%;"></div>Optimal path</div>
+      <div class="li"><div class="lsq" style="background:transparent;border:2px dashed #EF9F27;"></div>Alt path</div>
+    </div>
+    <div id="route-info"></div>
+  </div>
+</div>
+
+<script>
+const svg = document.getElementById('mapsvg');
+let curFloor = 'ground';
+let zoom = 1, panX = 0, panY = 0;
+let isDrag = false, lastX, lastY, dragStart;
+let selectedId = null;
+
+function el(tag, attrs={}, txt) {
+  const e = document.createElementNS('http://www.w3.org/2000/svg', tag);
+  Object.entries(attrs).forEach(([k,v]) => e.setAttribute(k,v));
+  if (txt !== undefined) e.textContent = txt;
+  return e;
+}
+
+const CW = 900, CH = 600;
+const RW = 72, RH = 62;
+const COR = 52;
+
+const LAYOUT = {
+  north: { y: 80,  rooms: ['N01','N02','N03','N04','N05'], label:'North Wing' },
+  south: { y: 460, rooms: ['S01','S02','S03','S04','S05'], label:'South Wing' },
+  west:  { x: 60,  rooms: ['W01','W02','W03','W04'],       label:'West Wing'  },
+  east:  { x: 772, rooms: ['E01','E02','E03','E04'],       label:'East Wing'  },
+};
+
+const FIRST_LAYOUT = {
+  north: { y: 80,  rooms: ['N101','N102','N103','N104','N105'], label:'North Wing' },
+  south: { y: 460, rooms: ['S201','S202','S203','S204','S205'], label:'South Wing' },
+  west:  { x: 60,  rooms: ['W101','W102','W103','W104'],         label:'West Wing'  },
+  east:  { x: 772, rooms: ['E101','E102','E103','E104'],         label:'East Wing'  },
+};
+
+const CORR_X1 = 195, CORR_X2 = 705;
+const CORR_Y1 = 222, CORR_Y2 = 358;
+
+const roomData = {};
+function mkRoom(id, wing, idx, floor) {
+  const cap = 30;
+  const occ = Math.floor(Math.random() * 28) + 1;
+  roomData[id] = { id, wing, idx, floor, cap, occ, status: occ < 15 ? 'available' : 'occupied' };
+}
+
+Object.entries(LAYOUT).forEach(([wing, info]) => {
+  info.rooms.forEach((id,i) => mkRoom(id, wing, i, 'ground'));
+});
+Object.entries(FIRST_LAYOUT).forEach(([wing, info]) => {
+  info.rooms.forEach((id,i) => mkRoom(id, wing, i, 'first'));
+});
+
+function getRoomRect(id) {
+  const r = roomData[id];
+  const layout = r.floor === 'ground' ? LAYOUT : FIRST_LAYOUT;
+  const info = layout[r.wing];
+  if (r.wing === 'north' || r.wing === 'south') {
+    const totalW = info.rooms.length * (RW + 6) - 6;
+    const startX = (CW - totalW) / 2;
+    const x = startX + r.idx * (RW + 6);
+    const y = r.wing === 'north' ? info.y : info.y;
+    return { x, y, w: RW, h: RH, wing: r.wing };
+  } else {
+    const totalH = info.rooms.length * (RH + 6) - 6;
+    const startY = (CH - totalH) / 2;
+    const y = startY + r.idx * (RH + 6);
+    const x = r.wing === 'west' ? info.x : info.x - RW;
+    return { x, y, w: RW, h: RH, wing: r.wing };
+  }
+}
+
+function getRoomCenter(id) {
+  const rc = getRoomRect(id);
+  return { x: rc.x + rc.w / 2, y: rc.y + rc.h / 2 };
+}
+
+function getCorridorEntry(id) {
+  const rc = getRoomRect(id);
+  const r = roomData[id];
+  if (r.wing === 'north') return { x: rc.x + rc.w/2, y: CORR_Y1 };
+  if (r.wing === 'south') return { x: rc.x + rc.w/2, y: CORR_Y2 };
+  if (r.wing === 'west')  return { x: CORR_X1, y: rc.y + rc.h/2 };
+  if (r.wing === 'east')  return { x: CORR_X2, y: rc.y + rc.h/2 };
+}
+
+const KIOSK = { x: CW/2, y: CH/2 };
+const JUNCTIONS = [
+  { x: CORR_X1, y: CORR_Y1, id:'NW' },
+  { x: CORR_X2, y: CORR_Y1, id:'NE' },
+  { x: CORR_X1, y: CORR_Y2, id:'SW' },
+  { x: CORR_X2, y: CORR_Y2, id:'SE' },
+  { x: CW/2, y: CH/2,       id:'CENTER' },
+];
+
+function dist(a, b) { return Math.hypot(a.x - b.x, a.y - b.y); }
+
+function getRoutes(targetId) {
+  const entry = getCorridorEntry(targetId);
+  const rc = getRoomRect(targetId);
+  const roomEntry = { x: rc.x + (roomData[targetId].wing === 'east' ? rc.w : 0), y: rc.y + rc.h/2 };
+  if (roomData[targetId].wing === 'north') roomEntry.x = rc.x + rc.w/2;
+  if (roomData[targetId].wing === 'south') roomEntry.x = rc.x + rc.w/2;
+  if (roomData[targetId].wing === 'north') roomEntry.y = rc.y + rc.h;
+  if (roomData[targetId].wing === 'south') roomEntry.y = rc.y;
+
+  const K = KIOSK;
+  const w = roomData[targetId].wing;
+
+  const routes = [];
+
+  if (w === 'north') {
+    routes.push({ pts:[K,{x:K.x,y:CORR_Y1},{x:entry.x,y:CORR_Y1},roomEntry], label:'Center → North corridor', dist:0 });
+    routes.push({ pts:[K,{x:CORR_X1,y:K.y},{x:CORR_X1,y:CORR_Y1},{x:entry.x,y:CORR_Y1},roomEntry], label:'West corridor → North', dist:0 });
+    routes.push({ pts:[K,{x:CORR_X2,y:K.y},{x:CORR_X2,y:CORR_Y1},{x:entry.x,y:CORR_Y1},roomEntry], label:'East corridor → North', dist:0 });
+  } else if (w === 'south') {
+    routes.push({ pts:[K,{x:K.x,y:CORR_Y2},{x:entry.x,y:CORR_Y2},roomEntry], label:'Center → South corridor', dist:0 });
+    routes.push({ pts:[K,{x:CORR_X1,y:K.y},{x:CORR_X1,y:CORR_Y2},{x:entry.x,y:CORR_Y2},roomEntry], label:'West corridor → South', dist:0 });
+    routes.push({ pts:[K,{x:CORR_X2,y:K.y},{x:CORR_X2,y:CORR_Y2},{x:entry.x,y:CORR_Y2},roomEntry], label:'East corridor → South', dist:0 });
+  } else if (w === 'west') {
+    routes.push({ pts:[K,{x:CORR_X1,y:K.y},{x:CORR_X1,y:entry.y},roomEntry], label:'Direct → West corridor', dist:0 });
+    routes.push({ pts:[K,{x:K.x,y:CORR_Y1},{x:CORR_X1,y:CORR_Y1},{x:CORR_X1,y:entry.y},roomEntry], label:'North junction → West', dist:0 });
+    routes.push({ pts:[K,{x:K.x,y:CORR_Y2},{x:CORR_X1,y:CORR_Y2},{x:CORR_X1,y:entry.y},roomEntry], label:'South junction → West', dist:0 });
+  } else {
+    routes.push({ pts:[K,{x:CORR_X2,y:K.y},{x:CORR_X2,y:entry.y},roomEntry], label:'Direct → East corridor', dist:0 });
+    routes.push({ pts:[K,{x:K.x,y:CORR_Y1},{x:CORR_X2,y:CORR_Y1},{x:CORR_X2,y:entry.y},roomEntry], label:'North junction → East', dist:0 });
+    routes.push({ pts:[K,{x:K.x,y:CORR_Y2},{x:CORR_X2,y:CORR_Y2},{x:CORR_X2,y:entry.y},roomEntry], label:'South junction → East', dist:0 });
+  }
+
+  routes.forEach(route => {
+    let d = 0;
+    for (let i = 1; i < route.pts.length; i++) d += dist(route.pts[i-1], route.pts[i]);
+    route.dist = Math.round(d);
+  });
+  routes.sort((a,b) => a.dist - b.dist);
+  return routes;
+}
+
+function ptsStr(pts) { return pts.map(p=>`${p.x},${p.y}`).join(' '); }
+
+function drawFloor(floor) {
+  svg.innerHTML = '';
+  const layout = floor === 'ground' ? LAYOUT : FIRST_LAYOUT;
+
+  const bgRect = el('rect',{x:0,y:0,width:CW,height:CH,fill:'#0f1117'});
+  svg.appendChild(bgRect);
+
+  for (let gx=0;gx<CW;gx+=44) svg.appendChild(el('line',{x1:gx,y1:0,x2:gx,y2:CH,stroke:'#161c28','stroke-width':0.5}));
+  for (let gy=0;gy<CH;gy+=44) svg.appendChild(el('line',{x1:0,y1:gy,x2:CW,y2:gy,stroke:'#161c28','stroke-width':0.5}));
+
+  const outerG = el('g');
+  const outerRect = el('rect',{x:CORR_X1-8,y:CORR_Y1-8,width:CORR_X2-CORR_X1+16,height:CORR_Y2-CORR_Y1+16,rx:6,fill:'#12182a',stroke:'#2a3a55','stroke-width':1.5});
+  outerG.appendChild(outerRect);
+  svg.appendChild(outerG);
+
+  const corridorPaths = [
+    [CORR_X1,CORR_Y1,CORR_X2-CORR_X1,CORR_Y2-CORR_Y1],
+  ];
+  const cBg = el('rect',{x:CORR_X1,y:CORR_Y1,width:CORR_X2-CORR_X1,height:CORR_Y2-CORR_Y1,fill:'#1a2a42',stroke:'#378ADD','stroke-width':1.5});
+  svg.appendChild(cBg);
+
+  const hLine = el('line',{x1:CORR_X1,y1:CH/2,x2:CORR_X2,y2:CH/2,stroke:'rgba(55,138,221,0.25)','stroke-width':1,'stroke-dasharray':'6,6'});
+  const vLine = el('line',{x1:CW/2,y1:CORR_Y1,x2:CW/2,y2:CORR_Y2,stroke:'rgba(55,138,221,0.25)','stroke-width':1,'stroke-dasharray':'6,6'});
+  svg.appendChild(hLine); svg.appendChild(vLine);
+
+  const cTxt = el('text',{x:CW/2,y:CH/2+4,fill:'rgba(55,138,221,0.5)','font-size':11,'font-weight':700,'text-anchor':'middle','letter-spacing':3},'CORRIDOR');
+  svg.appendChild(cTxt);
+
+  JUNCTIONS.filter(j=>j.id!=='CENTER').forEach(j=>{
+    const dot = el('circle',{cx:j.x,cy:j.y,r:5,fill:'#378ADD',opacity:0.6});
+    svg.appendChild(dot);
+    const lbl = el('text',{x:j.x+8,y:j.y-6,fill:'#378ADD','font-size':8,'font-weight':700,opacity:0.7},j.id);
+    svg.appendChild(lbl);
+  });
+
+  const allIds = Object.values(layout).flatMap(info => info.rooms);
+  allIds.forEach(id => {
+    const r = roomData[id];
+    const rc = getRoomRect(id);
+    const isAvail = r.status === 'available';
+    const fill = isAvail ? '#0d2b14' : '#2b0d0d';
+    const stroke = isAvail ? '#3d9a3d' : '#bb3333';
+    const isSelected = id === selectedId;
+    const g = el('g',{style:'cursor:pointer;'});
+
+    if (isSelected) {
+      const glow = el('rect',{x:rc.x-4,y:rc.y-4,width:rc.w+8,height:rc.h+8,rx:8,fill:'none',stroke:'#FFD600','stroke-width':2.5,opacity:0.8});
+      g.appendChild(glow);
+    }
+
+    const box = el('rect',{x:rc.x,y:rc.y,width:rc.w,height:rc.h,rx:5,fill:isSelected?'#2a2200':fill,stroke:isSelected?'#FFD600':stroke,'stroke-width':isSelected?2:1.2});
+    g.appendChild(box);
+
+    const idTxt = el('text',{x:rc.x+rc.w/2,y:rc.y+rc.h/2-7,fill:'#c8d8e8','font-size':11,'font-weight':700,'text-anchor':'middle'},id);
+    g.appendChild(idTxt);
+    const occTxt = el('text',{x:rc.x+rc.w/2,y:rc.y+rc.h/2+8,fill:isAvail?'#4daa4d':'#cc4444','font-size':9,'text-anchor':'middle'},r.occ+'/'+r.cap);
+    g.appendChild(occTxt);
+
+    const bw=30,bh=13,bx=rc.x+rc.w/2-bw/2,by=rc.y+rc.h-18;
+    g.appendChild(el('rect',{x:bx,y:by,width:bw,height:bh,rx:6,fill:isAvail?'#162b16':'#2b1212'}));
+    g.appendChild(el('text',{x:rc.x+rc.w/2,y:by+9,fill:isAvail?'#4daa4d':'#cc4444','font-size':8,'font-weight':700,'text-anchor':'middle'},isAvail?'FREE':'BUSY'));
+
+    const doorAttrs = getDoorAttrs(rc, r.wing);
+    g.appendChild(el('rect',{...doorAttrs,fill:'#c0391a',stroke:'#e24b4b','stroke-width':1,rx:2}));
+
+    g.addEventListener('click', ()=>openInfo(id));
+    svg.appendChild(g);
+  });
+
+  Object.entries(layout).forEach(([wing,info])=>{
+    let tx,ty,anchor='middle';
+    if(wing==='north'){tx=CW/2;ty=info.y-10;}
+    else if(wing==='south'){ty=info.y+RH+16;tx=CW/2;}
+    else if(wing==='west'){tx=info.x-10;ty=CH/2;anchor='end';}
+    else{tx=info.x+RW+10;ty=CH/2;anchor='start';}
+    const wlbl=el('text',{x:tx,y:ty,fill:'#4a5a70','font-size':10,'font-weight':700,'text-anchor':anchor,'letter-spacing':1},info.label.toUpperCase());
+    if(wing==='west') wlbl.setAttribute('transform',`rotate(-90,${tx},${ty})`);
+    if(wing==='east') wlbl.setAttribute('transform',`rotate(90,${tx},${ty})`);
+    svg.appendChild(wlbl);
+  });
+
+  drawKiosk();
+  drawRoutesIfNeeded();
+}
+
+function getDoorAttrs(rc, wing) {
+  if (wing==='north') return {x:rc.x+rc.w/2-11,y:rc.y+rc.h-4,width:22,height:6};
+  if (wing==='south') return {x:rc.x+rc.w/2-11,y:rc.y-2,width:22,height:6};
+  if (wing==='west')  return {x:rc.x+rc.w-4,y:rc.y+rc.h/2-11,width:6,height:22};
+  if (wing==='east')  return {x:rc.x-2,y:rc.y+rc.h/2-11,width:6,height:22};
+  return {};
+}
+
+function drawKiosk() {
+  const x=KIOSK.x, y=KIOSK.y;
+  const g=el('g');
+  g.appendChild(el('circle',{cx:x,cy:y,r:16,fill:'rgba(226,75,75,0.12)',stroke:'#e24b4b','stroke-width':1,'stroke-dasharray':'4,3'}));
+  g.appendChild(el('circle',{cx:x,cy:y,r:9,fill:'#e24b4b'}));
+  g.appendChild(el('text',{x,y:y+3.5,fill:'#fff','font-size':7,'font-weight':700,'text-anchor':'middle'},'YOU'));
+  svg.appendChild(g);
+}
+
+function drawRoutesIfNeeded() {
+  if (!selectedId || roomData[selectedId].floor !== curFloor) return;
+  const routes = getRoutes(selectedId);
+  const colors = ['#378ADD','#EF9F27'];
+  const dashes = ['none','8,5'];
+  const widths = [3, 2];
+
+  routes.slice(0,2).reverse().forEach((route,i)=>{
+    const pts = ptsStr(route.pts);
+    const line = el('polyline',{points:pts,stroke:colors[1-i],'stroke-width':widths[1-i],fill:'none','stroke-linecap':'round','stroke-linejoin':'round','stroke-dasharray':dashes[1-i],opacity:i===1?1:0.55});
+    svg.appendChild(line);
+  });
+
+  const best = routes[0];
+  const lastPt = best.pts[best.pts.length-1];
+  svg.appendChild(el('circle',{cx:lastPt.x,cy:lastPt.y,r:7,fill:'#378ADD',stroke:'#fff','stroke-width':1.5}));
+
+  const ri = document.getElementById('route-info');
+  ri.style.display = 'block';
+  ri.innerHTML =
+    `<b style="color:#378ADD">Optimal:</b> ${routes[0].label}<br><span style="color:#5a6a80">${routes[0].dist} units</span><br><br>` +
+    `<b style="color:#EF9F27">Alt:</b> ${routes[1]?.label||'-'}<br><span style="color:#5a6a50">${routes[1]?.dist||'-'} units</span>`;
+}
+
+function openInfo(id) {
+  selectedId = id;
+  const r = roomData[id];
+  document.getElementById('iname').textContent = 'Room ' + id;
+  document.getElementById('irow').innerHTML =
+    `Floor: <b style="color:#c8d8e8">${r.floor==='first'?'First':'Ground'} floor</b><br>`+
+    `Wing: <b style="color:#c8d8e8">${r.wing.charAt(0).toUpperCase()+r.wing.slice(1)}</b><br>`+
+    `Occupancy: <b style="color:#c8d8e8">${r.occ} / ${r.cap}</b>`;
+  const badge=document.getElementById('ibadge');
+  badge.textContent=r.status==='available'?'Available':'Occupied';
+  badge.className='ibadge '+(r.status==='available'?'avail':'busy');
+  document.getElementById('info').style.display='block';
+  document.getElementById('route-info').style.display='none';
+  drawFloor(curFloor);
+}
+
+function closeInfo() {
+  selectedId=null;
+  document.getElementById('info').style.display='none';
+  document.getElementById('route-info').style.display='none';
+  drawFloor(curFloor);
+}
+
+function doNav() {
+  const r = roomData[selectedId];
+  if (r.floor !== curFloor) { showFloor(r.floor); return; }
+  drawFloor(curFloor);
+}
+
+function showFloor(f) {
+  curFloor=f;
+  ['btn-gf','btn-ff'].forEach(id=>document.getElementById(id).classList.remove('on'));
+  document.getElementById(f==='ground'?'btn-gf':'btn-ff').classList.add('on');
+  document.getElementById('route-info').style.display='none';
+  drawFloor(f);
+}
+
+function applyT() { document.getElementById('mapsvg').style.transform=`translate(${panX}px,${panY}px) scale(${zoom})`; }
+
+const wrap=document.getElementById('canvas-wrap');
+wrap.addEventListener('mousedown',e=>{isDrag=true;lastX=e.clientX;lastY=e.clientY;dragStart={x:e.clientX,y:e.clientY};});
+wrap.addEventListener('mousemove',e=>{
+  if(!isDrag)return;
+  panX+=e.clientX-lastX;panY+=e.clientY-lastY;
+  lastX=e.clientX;lastY=e.clientY;
+  applyT();
+});
+wrap.addEventListener('mouseup',e=>{isDrag=false;});
+wrap.addEventListener('mouseleave',()=>isDrag=false);
+wrap.addEventListener('wheel',e=>{
+  e.preventDefault();
+  zoom=Math.max(0.4,Math.min(3.5,zoom*(e.deltaY<0?1.12:0.89)));
+  applyT();
+},{passive:false});
+
+let pinchD=null;
+wrap.addEventListener('touchstart',e=>{
+  if(e.touches.length===1){isDrag=true;lastX=e.touches[0].clientX;lastY=e.touches[0].clientY;dragStart={x:lastX,y:lastY};}
+  if(e.touches.length===2){isDrag=false;pinchD=Math.hypot(e.touches[0].clientX-e.touches[1].clientX,e.touches[0].clientY-e.touches[1].clientY);}
+},{passive:true});
+wrap.addEventListener('touchmove',e=>{
+  e.preventDefault();
+  if(e.touches.length===1&&isDrag){panX+=e.touches[0].clientX-lastX;panY+=e.touches[0].clientY-lastY;lastX=e.touches[0].clientX;lastY=e.touches[0].clientY;applyT();}
+  if(e.touches.length===2&&pinchD){const d=Math.hypot(e.touches[0].clientX-e.touches[1].clientX,e.touches[0].clientY-e.touches[1].clientY);zoom=Math.max(0.4,Math.min(3.5,zoom*d/pinchD));pinchD=d;applyT();}
+},{passive:false});
+wrap.addEventListener('touchend',e=>{
+  if(e.changedTouches.length===1&&dragStart){const dx=e.changedTouches[0].clientX-dragStart.x,dy=e.changedTouches[0].clientY-dragStart.y;if(Math.hypot(dx,dy)<6){const cr=wrap.getBoundingClientRect();const mx=(e.changedTouches[0].clientX-cr.left-panX)/zoom;const my=(e.changedTouches[0].clientY-cr.top-panY)/zoom;}}
+  isDrag=false;pinchD=null;dragStart=null;
+},{passive:true});
+
+function zoomBy(f){zoom=Math.max(0.4,Math.min(3.5,zoom*f));applyT();}
+function resetView(){zoom=1;panX=0;panY=0;applyT();}
+window.showFloor=showFloor;window.zoomBy=zoomBy;window.resetView=resetView;window.closeInfo=closeInfo;window.doNav=doNav;
+
+showFloor('ground');
+</script>

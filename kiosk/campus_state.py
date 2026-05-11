@@ -11,7 +11,7 @@ from typing import Any, Literal, Optional
 
 FACULTY_AVAILABLE = "AVAILABLE"
 FACULTY_BUSY = "BUSY"
-ROOM_AVAILABLE_THRESHOLD = 5
+ROOM_AVAILABLE_THRESHOLD = 15
 
 
 @dataclass(slots=True)
@@ -27,6 +27,10 @@ class RoomState:
     y: int = 0
     width: int = 80
     height: int = 60
+    floor: str = "ground"
+    wing: str = "north"
+    index: int = 0
+    threshold: int = ROOM_AVAILABLE_THRESHOLD
 
 
 @dataclass(slots=True)
@@ -67,18 +71,23 @@ class CampusState:
         with self._lock:
             for room in room_layout:
                 room_id = str(room["room_id"])
+                threshold = int(room.get("threshold", ROOM_AVAILABLE_THRESHOLD))
                 existing = self.rooms.get(room_id)
                 occupancy = existing.occupancy_count if existing is not None else int(room.get("occupancy_count", 0))
                 self.rooms[room_id] = RoomState(
                     occupancy_count=occupancy,
-                    capacity=int(room.get("capacity", ROOM_AVAILABLE_THRESHOLD)),
-                    available=occupancy < ROOM_AVAILABLE_THRESHOLD,
+                    capacity=int(room.get("capacity", threshold)),
+                    available=occupancy < threshold,
                     last_updated=float(room.get("last_updated", 0.0)),
                     name=str(room.get("name", room_id)),
                     x=int(room.get("x", 0)),
                     y=int(room.get("y", 0)),
                     width=int(room.get("width", 80)),
                     height=int(room.get("height", 60)),
+                    floor=str(room.get("floor", "ground")),
+                    wing=str(room.get("wing", "north")),
+                    index=int(room.get("index", 0)),
+                    threshold=threshold,
                 )
 
     def configure_faculty(self, faculty_layout: list[dict[str, Any]]) -> None:
@@ -86,11 +95,12 @@ class CampusState:
         with self._lock:
             for member in faculty_layout:
                 faculty_id = str(member["faculty_id"])
+                status = str(member.get("status", FACULTY_AVAILABLE)).upper()
                 self.faculty[faculty_id] = FacultyState(
                     name=str(member.get("name", faculty_id)),
                     dept=str(member.get("dept", "General")),
                     room=str(member.get("room", "Unknown")),
-                    status=str(member.get("status", FACULTY_AVAILABLE)),
+                    status=FACULTY_BUSY if status == FACULTY_BUSY else FACULTY_AVAILABLE,
                 )
 
     def update_room(self, room_id: str, count: int) -> None:
@@ -106,12 +116,13 @@ class CampusState:
                     name=room_id,
                 )
                 self.rooms[room_id] = room
-            room.occupancy_count = max(0, count)
-            room.available = room.occupancy_count < ROOM_AVAILABLE_THRESHOLD
+            room.occupancy_count = max(0, int(count))
+            room.available = room.occupancy_count < room.threshold
             room.last_updated = self._now()
 
-    def update_faculty_status(self, faculty_id: str, status: Literal["AVAILABLE", "BUSY"]) -> None:
+    def update_faculty_status(self, faculty_id: str, status: Literal["AVAILABLE", "BUSY"] | str) -> None:
         """Update a faculty member's availability status."""
+        normalised = FACULTY_BUSY if str(status).upper() == FACULTY_BUSY else FACULTY_AVAILABLE
         with self._lock:
             member = self.faculty.get(faculty_id)
             if member is None:
@@ -119,10 +130,10 @@ class CampusState:
                     name=faculty_id,
                     dept="General",
                     room="Unknown",
-                    status=status,
+                    status=normalised,
                 )
             else:
-                member.status = status
+                member.status = normalised
 
     def snapshot(self) -> dict[str, Any]:
         """Return a serialisable snapshot for UI consumption."""
@@ -138,7 +149,7 @@ class CampusState:
 
     @staticmethod
     def _now() -> float:
-        """Return a monotonic timestamp expressed in epoch seconds."""
+        """Return an epoch-second timestamp."""
         import time
 
         return time.time()
